@@ -232,7 +232,7 @@ fn encode_section(w: &mut Writer, section: &Section, plains: i32) {
             w.i16(i16::try_from(non_air).expect("at most 4096"));
             let mut palette: Vec<u16> = Vec::new();
             let mut slot_of: HashMap<u16, u64> = HashMap::new();
-            for &v in blocks.iter() {
+            for &v in blocks {
                 slot_of.entry(v).or_insert_with(|| {
                     palette.push(v);
                     (palette.len() - 1) as u64

@@ -41,9 +41,9 @@ const columns = (bot) => new Set(bot.world.getColumns().map((c) => `${c.chunkX},
   a.setControlState('forward', true);
   await until('Alice to cross into chunk z=1', () => a.entity.position.z >= 17, 15000);
   a.setControlState('forward', false);
-  await until('new row z=5 loaded and z=-4 dropped', () => {
+  await until('full 9x9 view loaded after moving to z=1', () => {
     const c = columns(a);
-    return c.has('0,5') && !c.has('0,-4');
+    return c.size === 81 && c.has('0,5') && !c.has('0,-4');
   });
   const after = columns(a);
   console.log('streaming ok: moved to z=%s, %d columns held', a.entity.position.z.toFixed(1), after.size);

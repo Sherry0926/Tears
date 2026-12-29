@@ -24,6 +24,8 @@ pub enum CompressError {
     BadSize,
     /// A packet below the threshold was sent compressed.
     BelowThreshold,
+    /// A packet at or above the threshold was sent uncompressed.
+    UncompressedAboveThreshold,
     /// The zlib stream was corrupt or did not match its declared size.
     Corrupt,
 }
@@ -34,6 +36,9 @@ impl fmt::Display for CompressError {
             Self::Length(e) => write!(f, "bad data length: {e}"),
             Self::BadSize => f.write_str("uncompressed size out of range"),
             Self::BelowThreshold => f.write_str("compressed packet below threshold"),
+            Self::UncompressedAboveThreshold => {
+                f.write_str("packet at or above threshold was sent uncompressed")
+            }
             Self::Corrupt => f.write_str("corrupt compressed packet"),
         }
     }
@@ -56,6 +61,9 @@ pub fn open_payload(
     let (declared, used) = decode_var_i32(payload).map_err(CompressError::Length)?;
     let rest = &payload[used..];
     if declared == 0 {
+        if rest.len() >= threshold {
+            return Err(CompressError::UncompressedAboveThreshold);
+        }
         return Ok(rest.to_vec());
     }
     let declared = usize::try_from(declared).map_err(|_| CompressError::BadSize)?;
@@ -118,6 +126,38 @@ mod tests {
         let f = build_frame(0x26, &[1, 2, 3], Some(256));
         assert_eq!(open_payload(&payload(&f), 256, 1 << 20).unwrap(), [0x26, 1, 2, 3]);
         assert_eq!(f, [5, 0, 0x26, 1, 2, 3]);
+    }
+
+    #[test]
+    fn compression_starts_at_the_exact_threshold() {
+        // The packet length includes its one-byte id: 254 body bytes make 255,
+        // while 255 body bytes land exactly on the configured 256-byte threshold.
+        let below = payload(&build_frame(0x26, &[7; 254], Some(256)));
+        assert_eq!(below[0], 0, "packets below the threshold stay uncompressed");
+
+        let at = payload(&build_frame(0x26, &[7; 255], Some(256)));
+        assert_eq!(decode_var_i32(&at), Ok((256, 2)), "threshold-sized packet is compressed");
+        let decoded = open_payload(&at, 256, 1 << 20).unwrap();
+        assert_eq!(decoded.len(), 256);
+        assert_eq!(decoded[0], 0x26);
+        assert_eq!(&decoded[1..], &[7; 255]);
+    }
+
+    #[test]
+    fn rejects_uncompressed_packets_at_or_above_threshold() {
+        let below = payload(&build_frame(0x26, &[7; 254], Some(256)));
+        assert!(open_payload(&below, 256, 1 << 20).is_ok());
+
+        let mut at = vec![0, 0x26];
+        at.extend_from_slice(&[7; 255]);
+        let mut above = vec![0, 0x26];
+        above.extend_from_slice(&[7; 256]);
+        for payload in [at, above] {
+            assert_eq!(
+                open_payload(&payload, 256, 1 << 20),
+                Err(CompressError::UncompressedAboveThreshold)
+            );
+        }
     }
 
     #[test]
