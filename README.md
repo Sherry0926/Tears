@@ -2,7 +2,7 @@
 
 Tears is an in-progress Rust server core for Minecraft: Java Edition **1.21.11**. A Java Bukkit compatibility bridge is a future goal, not part of the current prototype.
 
-> Status: **M2c prototype**. The server supports offline-mode login, a mutable in-memory flat world, player list/chat, movement-driven chunk streaming, and player entity visibility/movement sync. Validation uses Mineflayer bots only; the official Minecraft client has not been tested. There is no performance claim yet.
+> Status: **M2c prototype; M3 load-test tooling in progress**. The server supports offline-mode login, a mutable in-memory flat world, player list/chat, movement-driven chunk streaming, and player entity visibility/movement sync. Mineflayer validates protocol behavior; an official client confirmed entity spawn/despawn, but not every interaction. There is no performance claim yet.
 
 ### What works and what does not
 
@@ -41,6 +41,20 @@ node play.js 25599                   # player list, chat, movement, chunk stream
 node blocks.js 25599                 # break/place, late-joiner chunk encoding, refused edits
 node entities.js 25599               # remote player spawn, pose sync, view transitions, leave
 ```
+
+## Load testing (M3 in progress)
+
+Build the server once, then run the local smoke test from `tests/bots`:
+
+```powershell
+cargo build -p tears-server
+cd tests/bots
+node bench.js --start-server --bots 5 --duration 5 --ramp-ms 500 --port 25566 --view-distance 1
+```
+
+For a 100-bot run, use `node bench.js --start-server --bots 100 --duration 60 --ramp-ms 100 --port 25566 --view-distance 1 --output tears-100.json`. The harness starts Tears with a sufficient temporary player cap, ramps Mineflayer clients, moves and turns them, then prints join latency, movement packet rates, process CPU/RSS, and tick telemetry summaries. Bots skip Mineflayer world/chunk interpretation so the runner focuses on network and server load. For external comparisons, configure the target server with the same view distance (default 1) and player cap; `--view-distance` applies only when the harness starts Tears. To compare against an already-running offline-mode compatible server, omit `--start-server`, pass `--host` and `--port`, and optionally supply `--server-pid` for process CPU/RSS sampling.
+
+Tick-work telemetry currently measures an empty simulation loop; scheduler lag is reported separately and should not be treated as a complete game-tick benchmark. Paper/Vanilla comparisons still require equivalent hardware, view distance, world, player cap, and workload settings.
 
 ## Roadmap
 

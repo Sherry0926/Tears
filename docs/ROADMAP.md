@@ -22,10 +22,11 @@
 - Leave removes the player-list entry and any visible entity; lagged event receivers reconcile from authoritative shared state.
 - Mineflayer tests cover mutual spawn, position/orientation changes, chunk-boundary despawn/respawn, and disconnect cleanup. Official-client validation remains outstanding.
 
-## M3 — Reproducible performance baseline: next
+## M3 — Reproducible performance baseline: in progress
 
-Build a repeatable bot workload (for example, 100 clients joining and moving) and record tick time, memory, and CPU. Compare Tears with Paper or Vanilla only under documented equivalent conditions. Use those measurements before making optimization claims.
-
+- `tests/bots/bench.js` now provides a configurable ramped Mineflayer workload, movement, join-latency reporting, and optional server CPU/RSS sampling.
+- Tears can emit opt-in tick-work and scheduler-lag batches for the harness. Tick-work is an empty loop today, not a simulated game tick.
+- The tool is an initial measurement harness, not yet a validated 100-bot baseline or a Paper/Vanilla comparison. Establish equivalent settings and record repeatable runs before making performance claims.
 ## Deferred
 
 World persistence, online authentication/encryption, and the Bukkit bridge remain out of scope until the core and its performance baseline are more mature.
