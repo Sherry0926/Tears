@@ -1,0 +1,31 @@
+# Roadmap
+
+## M2a — Basic interaction: implemented
+
+- Validated player movement updates the loaded chunk window.
+- Player list and chat updates are broadcast to connected players.
+- Packet compression is negotiated and boundary-tested.
+- Mineflayer coverage exercises joins, chat, movement-driven streaming, and rate limits.
+
+## M2b — Mutable world: implemented prototype
+
+- Creative players can break and place supported full-cube blocks.
+- Edits are server-authoritative, held in memory, and broadcast to other players.
+- Reach, loaded-chunk, world-boundary, edit-budget, and rate checks are in place.
+- No persistence, survival simulation, lighting updates, or block entities yet.
+
+## M2c — Multiplayer entities: implemented prototype
+
+- Players appear as entities after completing configuration and entering play.
+- Validated position, yaw, pitch, and on-ground changes are shared with observers.
+- Visibility follows each observer's currently loaded chunk stream, including spawn/despawn when either player crosses a view boundary.
+- Leave removes the player-list entry and any visible entity; lagged event receivers reconcile from authoritative shared state.
+- Mineflayer tests cover mutual spawn, position/orientation changes, chunk-boundary despawn/respawn, and disconnect cleanup. Official-client validation remains outstanding.
+
+## M3 — Reproducible performance baseline: next
+
+Build a repeatable bot workload (for example, 100 clients joining and moving) and record tick time, memory, and CPU. Compare Tears with Paper or Vanilla only under documented equivalent conditions. Use those measurements before making optimization claims.
+
+## Deferred
+
+World persistence, online authentication/encryption, and the Bukkit bridge remain out of scope until the core and its performance baseline are more mature.

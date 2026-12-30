@@ -1,6 +1,6 @@
 //! The play state: world entry, movement, chunk streaming, player list and chat.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::conn::{Conn, READ_TIMEOUT, invalid, wire};
 use crate::interact::{self, Ctx, Interaction, pack_position};
-use crate::state::{Event, Player, Shared};
+use crate::state::{Event, Player, PlayerPose, Shared};
 
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(10);
 /// Largest legal coordinate (vanilla's world border limit).
@@ -22,6 +22,8 @@ const MAX_COORD: f64 = 30_000_000.0;
 const MAX_STEP: f64 = 64.0;
 /// Longest chat message vanilla allows.
 const MAX_CHAT_CHARS: usize = 256;
+/// The protocol-774 registry id for `minecraft:player`.
+const PLAYER_ENTITY_TYPE_ID: i32 = 155;
 
 /// Where players appear.
 pub const SPAWN: (f64, f64, f64) = (0.5, -60.0, 0.5);
@@ -30,7 +32,7 @@ pub const SPAWN: (f64, f64, f64) = (0.5, -60.0, 0.5);
 #[must_use]
 pub fn chunk_of(coord: f64) -> i32 {
     // MAX_COORD keeps the value far inside i32.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
         (coord / 16.0).floor() as i32
     }
@@ -269,16 +271,123 @@ async fn block_action(
     c.send(0x04, &w.into_inner()).await
 }
 
-/// Forwards one server event to this client.
-async fn on_event(c: &mut Conn, me: &Player, stream: &Streamer, event: Event) -> io::Result<()> {
-    match event {
-        Event::Join(p) if p.uuid != me.uuid => {
-            c.send(0x44, &player_info_body(std::slice::from_ref(&p))).await
+/// Sends one remote player's spawn packet.
+async fn spawn_player(c: &mut Conn, player: &Arc<Player>, pose: PlayerPose) -> io::Result<()> {
+    c.send(0x44, &player_info_body(std::slice::from_ref(player))).await?;
+    let mut w = Writer::new();
+    w.var_i32(player.entity).bytes(&player.uuid).var_i32(PLAYER_ENTITY_TYPE_ID);
+    w.f64(pose.position.0).f64(pose.position.1).f64(pose.position.2);
+    w.u8(0); // LpVec3 zero velocity uses the one-byte zero form.
+    w.i8(angle_byte(pose.pitch)).i8(angle_byte(pose.yaw)).i8(angle_byte(pose.yaw)).var_i32(0);
+    c.send(0x01, &w.into_inner()).await
+}
+
+/// Sends an absolute pose update, avoiding relative-delta overflow and drift.
+async fn sync_player(c: &mut Conn, player: &Player, pose: PlayerPose) -> io::Result<()> {
+    let mut w = Writer::new();
+    w.var_i32(player.entity);
+    w.f64(pose.position.0).f64(pose.position.1).f64(pose.position.2);
+    w.f64(0.0).f64(0.0).f64(0.0);
+    w.f32(pose.yaw).f32(pose.pitch).bool(pose.on_ground);
+    c.send(0x23, &w.into_inner()).await?;
+
+    let mut w = Writer::new();
+    w.var_i32(player.entity).i8(angle_byte(pose.yaw));
+    c.send(0x51, &w.into_inner()).await
+}
+
+/// Converts degrees to the protocol's signed byte angle representation.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn angle_byte(degrees: f32) -> i8 {
+    let quantized = (degrees.rem_euclid(360.0) * (256.0 / 360.0)).round() as u16;
+    let byte = u8::try_from(quantized % 256).expect("angle byte is in range");
+    i8::from_ne_bytes([byte])
+}
+
+async fn remove_entity(c: &mut Conn, entity: i32) -> io::Result<()> {
+    let mut w = Writer::new();
+    w.var_i32(1).var_i32(entity);
+    c.send(0x4b, &w.into_inner()).await
+}
+
+fn pose_in_stream(stream: &Streamer, pose: PlayerPose) -> bool {
+    stream.contains((chunk_of(pose.position.0), chunk_of(pose.position.2)))
+}
+
+/// Reconciles the client's visible player set with the authoritative roster snapshot.
+async fn reconcile_players(
+    c: &mut Conn,
+    shared: &Shared,
+    me: &Player,
+    stream: &Streamer,
+    visible: &mut HashSet<i32>,
+) -> io::Result<()> {
+    let desired: HashMap<_, _> = shared
+        .players_snapshot()
+        .into_iter()
+        .filter(|player| player.uuid != me.uuid && player.is_ready())
+        .map(|player| {
+            let pose = player.pose();
+            (player.entity, (player, pose))
+        })
+        .filter(|(_, (_, pose))| pose_in_stream(stream, *pose))
+        .collect();
+    let desired_ids: HashSet<_> = desired.keys().copied().collect();
+    let removed: Vec<_> = visible.difference(&desired_ids).copied().collect();
+    for entity in removed {
+        visible.remove(&entity);
+        remove_entity(c, entity).await?;
+    }
+
+    for (entity, (player, pose)) in desired {
+        if visible.insert(entity) {
+            spawn_player(c, &player, pose).await?;
+        } else {
+            sync_player(c, &player, pose).await?;
         }
-        Event::Leave(uuid) if uuid != me.uuid => {
+    }
+    Ok(())
+}
+
+/// Forwards one server event to this client.
+async fn on_event(
+    c: &mut Conn,
+    me: &Player,
+    stream: &Streamer,
+    visible: &mut HashSet<i32>,
+    event: Event,
+) -> io::Result<()> {
+    match event {
+        Event::Join(player) if player.uuid != me.uuid => {
+            c.send(0x44, &player_info_body(std::slice::from_ref(&player))).await
+        }
+        Event::Ready(player) if player.uuid != me.uuid => {
+            let pose = player.pose();
+            if pose_in_stream(stream, pose) && visible.insert(player.entity) {
+                spawn_player(c, &player, pose).await?;
+            }
+            Ok(())
+        }
+        Event::Move { player, pose } if player.uuid != me.uuid => {
+            if pose_in_stream(stream, pose) {
+                if visible.insert(player.entity) {
+                    spawn_player(c, &player, pose).await?;
+                } else {
+                    sync_player(c, &player, pose).await?;
+                }
+            } else if visible.remove(&player.entity) {
+                remove_entity(c, player.entity).await?;
+            }
+            Ok(())
+        }
+        Event::Leave(player) if player.uuid != me.uuid => {
             let mut w = Writer::new();
-            w.var_i32(1).bytes(&uuid);
-            c.send(0x43, &w.into_inner()).await
+            w.var_i32(1).bytes(&player.uuid);
+            c.send(0x43, &w.into_inner()).await?;
+            if visible.remove(&player.entity) {
+                remove_entity(c, player.entity).await?;
+            }
+            Ok(())
         }
         Event::Chat(line) => system_chat(c, &line).await,
         Event::Block { origin, x, y, z, state }
@@ -289,7 +398,6 @@ async fn on_event(c: &mut Conn, me: &Player, stream: &Streamer, event: Event) ->
         _ => Ok(()),
     }
 }
-
 /// Sends everything a client needs to appear in the world, up to the first chunks.
 async fn enter_world(
     c: &mut Conn,
@@ -348,7 +456,7 @@ async fn enter_world(
 ///
 /// `events` must have been subscribed to before `roster` was taken.
 // `x`/`y`/`z` coordinates and the `w`/`r` writer/reader are conventional short names here.
-#[allow(clippy::many_single_char_names)]
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
 pub(crate) async fn run(
     c: &mut Conn,
     shared: &Arc<Shared>,
@@ -367,8 +475,10 @@ pub(crate) async fn run(
     let mut scratch = Vec::with_capacity(64 * 1024);
     let delta = stream.move_to(center);
     send_chunks(c, shared, &delta, &mut scratch).await?;
+    let mut visible_entities = HashSet::new();
+    reconcile_players(c, shared, me, &stream, &mut visible_entities).await?;
 
-    let mut pos = SPAWN;
+    let mut pose = me.pose();
     let mut inter = Interaction::new();
     let mut chat_limit = RateLimit::new(5, Duration::from_secs(3));
     let mut tick = interval(KEEP_ALIVE_EVERY);
@@ -389,9 +499,10 @@ pub(crate) async fn run(
                 pending.get_or_insert((counter, Instant::now()));
             }
             event = events.recv() => match event {
-                Ok(event) => on_event(c, me, &stream, event).await?,
+                Ok(event) => on_event(c, me, &stream, &mut visible_entities, event).await?,
                 Err(RecvError::Lagged(n)) => {
                     warn!(player = %me.name, missed = n, "event queue overflowed");
+                    reconcile_players(c, shared, me, &stream, &mut visible_entities).await?;
                 }
                 Err(RecvError::Closed) => return Ok(()),
             },
@@ -404,20 +515,38 @@ pub(crate) async fn run(
                             pending = None;
                         }
                     }
-                    0x1d | 0x1e => {
+                   0x1d | 0x1e => {
                         let mut r = Reader::new(&body);
                         let (x, y, z) = (
                             r.f64().map_err(|e| wire(&e))?,
                             r.f64().map_err(|e| wire(&e))?,
                             r.f64().map_err(|e| wire(&e))?,
                         );
+                        let (yaw, pitch) = if id == 0x1e {
+                            (r.f32().map_err(|e| wire(&e))?, r.f32().map_err(|e| wire(&e))?)
+                        } else {
+                            (pose.yaw, pose.pitch)
+                        };
+                        let flags = r.u8().map_err(|e| wire(&e))?;
+                        if flags & !0x03 != 0 {
+                            return Err(invalid("invalid player movement flags"));
+                        }
+                        if !yaw.is_finite() || !pitch.is_finite() {
+                            return kick(c, "Invalid player rotation").await;
+                        }
                         let Some((x, y, z)) = sane_position(x, y, z) else {
                             return Err(invalid("non-finite or out-of-range position"));
                         };
-                        if too_fast((pos.0, pos.2), (x, z)) {
+                        if too_fast((pose.position.0, pose.position.2), (x, z)) {
                             return kick(c, "Moved too quickly").await;
                         }
-                        pos = (x, y, z);
+                        pose = PlayerPose {
+                            position: (x, y, z),
+                            yaw,
+                            pitch,
+                            on_ground: flags & 0x01 != 0,
+                        };
+                        shared.update_player_pose(me, pose);
                         let now = (chunk_of(x), chunk_of(z));
                         if now != center {
                             center = now;
@@ -426,7 +555,32 @@ pub(crate) async fn run(
                             c.send(0x5c, &w.into_inner()).await?;
                             let delta = stream.move_to(center);
                             send_chunks(c, shared, &delta, &mut scratch).await?;
+                            reconcile_players(c, shared, me, &stream, &mut visible_entities).await?;
                         }
+                    }
+                    0x1f => {
+                        let mut r = Reader::new(&body);
+                        let yaw = r.f32().map_err(|e| wire(&e))?;
+                        let pitch = r.f32().map_err(|e| wire(&e))?;
+                        let flags = r.u8().map_err(|e| wire(&e))?;
+                        if flags & !0x03 != 0 {
+                            return Err(invalid("invalid player movement flags"));
+                        }
+                        if !yaw.is_finite() || !pitch.is_finite() {
+                            return kick(c, "Invalid player rotation").await;
+                        }
+                        pose.yaw = yaw;
+                        pose.pitch = pitch;
+                        pose.on_ground = flags & 0x01 != 0;
+                        shared.update_player_pose(me, pose);
+                    }
+                    0x20 => {
+                        let flags = Reader::new(&body).u8().map_err(|e| wire(&e))?;
+                        if flags & !0x03 != 0 {
+                            return Err(invalid("invalid player movement flags"));
+                        }
+                        pose.on_ground = flags & 0x01 != 0;
+                        shared.update_player_pose(me, pose);
                     }
                     0x08 => {
                         let msg = Reader::new(&body).string(MAX_CHAT_CHARS).map_err(|e| wire(&e))?;
@@ -448,7 +602,7 @@ pub(crate) async fn run(
                     }
                     0x37 => inter.creative_slot(&body).map_err(|e| wire(&e))?,
                     0x28 | 0x3f => {
-                        let ctx = Ctx { shared, me, loaded: &stream, pos };
+                        let ctx = Ctx { shared, me, loaded: &stream, pos: pose.position };
                         block_action(c, &ctx, &mut inter, id, &body).await?;
                     }
                     0x06 | 0x07 => system_chat(c, "Commands are not implemented yet.").await?,
@@ -506,6 +660,24 @@ mod tests {
         assert_eq!((load.len(), unload.len(), s.len()), (9, 9, 9));
     }
 
+    #[test]
+    fn entity_angles_use_signed_protocol_bytes() {
+        assert_eq!(angle_byte(0.0), 0);
+        assert_eq!(angle_byte(90.0), 64);
+        assert_eq!(angle_byte(180.0), -128);
+        assert_eq!(angle_byte(270.0), -64);
+        assert_eq!(angle_byte(360.0), 0);
+    }
+
+    #[test]
+    fn entity_visibility_tracks_loaded_chunks_at_negative_coordinates() {
+        let mut stream = Streamer::new(1);
+        stream.move_to((0, 0));
+        let pose = PlayerPose { position: (-16.1, -60.0, 0.5), ..PlayerPose::default() };
+        assert!(!pose_in_stream(&stream, pose));
+        stream.move_to((-1, 0));
+        assert!(pose_in_stream(&stream, pose));
+    }
     #[test]
     fn rate_limit_is_a_sliding_window() {
         let t0 = Instant::now();

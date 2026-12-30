@@ -208,7 +208,7 @@ mod tests {
 
     fn setup() -> (Arc<Shared>, Player, Streamer) {
         let shared = Shared::new(Config::default());
-        let me = Player { entity: 7, uuid: [7; 16], name: "me".into() };
+        let me = Player::new(7, [7; 16], "me".into());
         let mut loaded = Streamer::new(2);
         loaded.move_to((0, 0));
         (shared, me, loaded)

@@ -1,27 +1,29 @@
 # Architecture
 
-## Scope of the first milestone
+## Current prototype scope
 
-Tears uses version-gated Java protocol adapters for version 1.21.11 and above. The current tree is an M1 prototype: bounded wire primitives, a `tokio` connection state machine (handshake, status, offline login, configuration, flat-world play) and tick-budget reporting. A shared in-memory world stores only edited chunks on top of a flat default. It is checked with bot clients only.
+Tears targets Minecraft Java Edition 1.21.11 (protocol 774). The M2 prototype has bounded wire primitives, a Tokio connection state machine, offline-mode login, packet compression, a flat in-memory world, creative block edits, player list/chat, movement-driven chunk streaming, and remote player entity synchronization. It has been exercised with Mineflayer bots, not the official client.
+
+M2c uses `Add Entity` for player appearance and absolute entity pose updates for movement/orientation. The server keeps an authoritative pose on each registered player and emits ordered lifecycle/pose events. Each observer tracks the remote entities whose chunks are in that observer's current loaded stream; moving either the observer or the remote player reconciles spawn/despawn transitions. A lagged event receiver reconciles against the current roster snapshot.
 
 ## Runtime boundaries
 
-World state is owned by the game thread. Network tasks decode bounded packet frames and submit immutable intents. Disk, compression and generation jobs use a bounded worker queue and return results to the game thread. No worker mutates world state directly.
+The current server uses connection-per-player Tokio tasks with shared in-memory player and world state protected by short-lived mutexes. There is not yet a dedicated game-state owner or a background worker pipeline. `tears-core` currently provides a tick clock and bounded FIFO primitive; those do not imply that world access has already moved to a game thread.
 
 ## Bukkit compatibility plan
 
-Existing Bukkit plugins are JVM JARs. Tears will run a separate Java bridge with a versioned RPC boundary to this Rust core.
+Existing Bukkit plugins are JVM JARs. Tears may eventually run a separate Java bridge with a versioned RPC boundary to this Rust core.
 
 1. Read `plugin.yml`; resolve dependency order; run `onLoad`, `onEnable`, and `onDisable`.
-2. Implement plugin manager, events, commands, scheduler, permissions and configuration APIs.
-3. Add player, world, entity and inventory facades backed by batched bridge calls.
+2. Implement plugin manager, events, commands, scheduler, permissions, and configuration APIs.
+3. Add player, world, entity, and inventory facades backed by batched bridge calls.
 4. Test selected open-source Bukkit plugins and publish a compatibility matrix.
 
 Plugins relying on `net.minecraft.server`, `org.bukkit.craftbukkit`, reflection against server internals, or Paper-only APIs remain unsupported until explicit adapters exist.
 
 ## Performance rules
 
-- All untrusted frame sizes have strict limits before allocation.
-- Background work is bounded; overload is observable instead of an OOM failure.
-- Each tick reports its time budget; profiling will track p50/p95/p99 tick duration and queue depth.
-- Optimisations require a benchmark or regression test.
+- Untrusted frame sizes have strict limits before allocation.
+- Background work and overload handling must be bounded when those jobs are introduced.
+- The tick clock exists, but repeatable tick, memory, and CPU benchmarks do not yet.
+- Optimizations require benchmark evidence or a regression test; no performance claim is made before M3.

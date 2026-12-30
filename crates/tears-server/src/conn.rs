@@ -204,7 +204,7 @@ async fn session(c: &mut Conn, shared: &Arc<Shared>, name: &str) -> io::Result<(
     let uuid = offline_uuid(name);
     let entity = i32::try_from(shared.next_entity.fetch_add(1, Ordering::Relaxed))
         .map_err(|_| invalid("entity id overflow"))?;
-    let me = Arc::new(Player { entity, uuid, name: name.to_owned() });
+    let me = Arc::new(Player::new(entity, uuid, name.to_owned()));
 
     // Subscribe before joining the roster so no other player's join is missed.
     let events = shared.subscribe();
@@ -245,6 +245,9 @@ async fn join(
     }
 
     configuration(c).await?;
+    if !shared.mark_player_ready(me) {
+        return Err(invalid("player left roster before entering play"));
+    }
     info!(player = %me.name, "joined");
     play::run(c, shared, me, events, roster).await
 }
